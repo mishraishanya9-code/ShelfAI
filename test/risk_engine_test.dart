@@ -63,4 +63,31 @@ void main() {
       expect(RiskEngine.getRiskLevel(80), 'High Risk');
     });
   });
+
+
+  group('Risk calculation using daysLeft', () {
+    test('10 days left should give low risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(10), 10);
+    });
+
+    test('5 days left should give low risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(5), 25);
+    });
+
+    test('3 days left should give medium risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(3), 50);
+    });
+
+    test('2 days left should give high risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(2), 70);
+    });
+
+    test('1 day left should give high risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(1), 85);
+    });
+
+    test('Expired item should give maximum risk', () {
+      expect(RiskEngine.calculateRiskFromDaysLeft(0), 100);
+    });
+  });
 }

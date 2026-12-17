@@ -1,15 +1,16 @@
 
+import '../models/pantry_item.dart';
 import 'risk_engine.dart';
 import 'weather_service.dart';
 
 class RiskAssessment {
-  final String foodName;
+  final PantryItem item;
   final int riskScore;
   final String riskLevel;
   final WeatherData weather;
 
   RiskAssessment({
-    required this.foodName,
+    required this.item,
     required this.riskScore,
     required this.riskLevel,
     required this.weather,
@@ -17,34 +18,26 @@ class RiskAssessment {
 }
 
 class RiskAssessmentService {
-  static Future<RiskAssessment> assessInventoryItem({
-    required String foodName,
-    required int shelfLife,
-    required int elapsedDays,
+  static Future<RiskAssessment> assessPantryItem({
+    required PantryItem item,
     required double latitude,
     required double longitude,
   }) async {
-    // Step 1: Fetch current outdoor weather.
+    // Fetch current outdoor weather information.
     final weather = await WeatherService.fetchWeather(
       latitude: latitude,
       longitude: longitude,
     );
 
-    // Step 2: Calculate the baseline inventory risk.
-    final score = RiskEngine.calculateInventoryRisk(
-      foodName: foodName,
-      shelfLife: shelfLife,
-      elapsedDays: elapsedDays,
+    // Calculate risk using the team's existing expiry estimate.
+    final score = RiskEngine.calculateRiskFromDaysLeft(
+      item.daysLeft,
     );
 
-    // Step 3: Determine the risk category.
-    final level = RiskEngine.getRiskLevel(score);
-
-    // Step 4: Return the complete assessment.
     return RiskAssessment(
-      foodName: foodName,
+      item: item,
       riskScore: score,
-      riskLevel: level,
+      riskLevel: RiskEngine.getRiskLevel(score),
       weather: weather,
     );
   }
