@@ -1,5 +1,5 @@
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../services/risk_engine.dart';
 
 class RiskIndicator extends StatelessWidget {
@@ -12,13 +12,14 @@ class RiskIndicator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final riskLevel = RiskEngine.getRiskLevel(score);
+    final safeScore = score.clamp(0, 100);
+    final riskLevel = RiskEngine.getRiskLevel(safeScore);
 
     Color riskColor;
 
-    if (score < 35) {
+    if (safeScore < 35) {
       riskColor = Colors.green;
-    } else if (score < 70) {
+    } else if (safeScore < 70) {
       riskColor = Colors.orange;
     } else {
       riskColor = Colors.red;
@@ -27,27 +28,52 @@ class RiskIndicator extends StatelessWidget {
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              Icons.warning_amber_rounded,
-              color: riskColor,
-              size: 35,
-            ),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            Row(
               children: [
-                Text(
-                  riskLevel,
-                  style: TextStyle(
-                    color: riskColor,
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
+                Icon(
+                  Icons.warning_amber_rounded,
+                  color: riskColor,
+                  size: 35,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    riskLevel,
+                    style: TextStyle(
+                      color: riskColor,
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
-                Text('Risk Score: $score/100'),
+                Text(
+                  '$safeScore/100',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 16,
+                  ),
+                ),
               ],
+            ),
+
+            const SizedBox(height: 16),
+
+            LinearProgressIndicator(
+              value: safeScore / 100,
+              minHeight: 10,
+              backgroundColor: Colors.grey.shade300,
+              color: riskColor,
+              borderRadius: BorderRadius.circular(10),
+            ),
+
+            const SizedBox(height: 8),
+
+            Text(
+              'Risk Score: $safeScore%',
+              style: const TextStyle(fontSize: 13),
             ),
           ],
         ),

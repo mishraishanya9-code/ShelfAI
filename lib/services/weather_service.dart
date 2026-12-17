@@ -1,4 +1,5 @@
 
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
@@ -24,20 +25,47 @@ class WeatherService {
       '&current=temperature_2m,relative_humidity_2m',
     );
 
-    final response = await http.get(url).timeout(
-      const Duration(seconds: 15),
-    );
+    try {
+      final response = await http.get(url).timeout(
+        const Duration(seconds: 15),
+      );
 
-    if (response.statusCode == 200) {
+      if (response.statusCode != 200) {
+        throw Exception(
+          'Weather API error: ${response.statusCode}',
+        );
+      }
+
       final data = jsonDecode(response.body);
+
+      if (data is! Map<String, dynamic> ||
+          data['current'] is! Map<String, dynamic>) {
+        throw const FormatException('Invalid weather data');
+      }
+
       final current = data['current'];
 
+      final temperature = current['temperature_2m'];
+      final humidity = current['relative_humidity_2m'];
+
+      if (temperature is! num || humidity is! num) {
+        throw const FormatException('Missing weather values');
+      }
+
       return WeatherData(
-        temperature: (current['temperature_2m'] as num).toDouble(),
-        humidity: (current['relative_humidity_2m'] as num).toInt(),
+        temperature: temperature.toDouble(),
+        humidity: humidity.toInt(),
       );
-    } else {
-      throw Exception('Failed to fetch weather data');
+
+    } on TimeoutException {
+      throw Exception('Weather request timed out. Try again.');
+
+    } on FormatException {
+      throw Exception('Invalid weather data received.');
+
+    } on http.ClientException {
+      throw Exception('Unable to connect to weather service.');
     }
   }
 }
+
