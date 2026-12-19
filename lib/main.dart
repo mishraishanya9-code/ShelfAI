@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import 'screens/risk_assessment_screen.dart';
 import 'screens/recipes_screen.dart';
 import 'screens/analytics_screen.dart';
 
@@ -14,10 +16,7 @@ class ShelfLifeApp extends StatelessWidget {
     return MaterialApp(
       title: 'ShelfLife AI',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: Colors.green,
-        useMaterial3: true,
-      ),
+      theme: ThemeData(colorSchemeSeed: Colors.green, useMaterial3: true),
       home: const HomeNavigationScreen(),
     );
   }
@@ -36,6 +35,7 @@ class _HomeNavigationScreenState extends State<HomeNavigationScreen> {
   final List<Widget> _screens = [
     RecipesScreen(),
     AnalyticsScreen(),
+    const RiskAssessmentScreen(),
   ];
 
   @override
@@ -59,6 +59,11 @@ class _HomeNavigationScreenState extends State<HomeNavigationScreen> {
             icon: Icon(Icons.analytics_outlined),
             selectedIcon: Icon(Icons.analytics),
             label: 'Analytics',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.warning_amber_outlined),
+            selectedIcon: Icon(Icons.warning_amber),
+            label: 'Risk Assessment',
           ),
         ],
       ),

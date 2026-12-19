@@ -1,14 +1,11 @@
+import 'package:flutter/material.dart';
 
-import 'package:material_ui/material_ui.dart';
 import '../services/risk_engine.dart';
 
 class RiskIndicator extends StatelessWidget {
   final int score;
 
-  const RiskIndicator({
-    super.key,
-    required this.score,
-  });
+  const RiskIndicator({super.key, required this.score});
 
   @override
   Widget build(BuildContext context) {
@@ -33,11 +30,7 @@ class RiskIndicator extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(
-                  Icons.warning_amber_rounded,
-                  color: riskColor,
-                  size: 35,
-                ),
+                Icon(Icons.warning_amber_rounded, color: riskColor, size: 35),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
