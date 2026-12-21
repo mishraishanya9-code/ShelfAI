@@ -1,6 +1,31 @@
 import 'package:flutter/material.dart';
-import '../models/waste_analytics.dart';
-import '../services/analytics_service.dart';
+import 'package:flutter/services.dart';
+
+class _CategoryStat {
+  final String category;
+  final int savedCount;
+  final int wastedCount;
+
+  const _CategoryStat({
+    required this.category,
+    required this.savedCount,
+    required this.wastedCount,
+  });
+
+  double get saveRate {
+    final total = savedCount + wastedCount;
+    if (total == 0) return 100.0;
+    return (savedCount / total) * 100.0;
+  }
+
+  _CategoryStat copyWith({int? savedCount, int? wastedCount}) {
+    return _CategoryStat(
+      category: category,
+      savedCount: savedCount ?? this.savedCount,
+      wastedCount: wastedCount ?? this.wastedCount,
+    );
+  }
+}
 
 class AnalyticsScreen extends StatefulWidget {
   const AnalyticsScreen({super.key});
@@ -10,27 +35,30 @@ class AnalyticsScreen extends StatefulWidget {
 }
 
 class _AnalyticsScreenState extends State<AnalyticsScreen> {
-  final AnalyticsService _analyticsService = AnalyticsService();
   final TextEditingController _ingredientController = TextEditingController();
   final TextEditingController _riskController = TextEditingController();
 
-  final Map<String, int> _currentRiskScores = {
-    'tomato': 80,
+  final Map<String, int> _riskScores = {
     'spinach': 90,
-    'banana': 50,
+    'tomato': 80,
     'milk': 60,
+    'banana': 50,
   };
 
-  late List<CategoryWasteStat> _categories;
+  List<_CategoryStat> _categories = [];
 
   @override
   void initState() {
     super.initState();
-    _categories = [
-      CategoryWasteStat(category: 'Vegetables', savedCount: 14, wastedCount: 2),
-      CategoryWasteStat(category: 'Dairy', savedCount: 8, wastedCount: 2),
-      CategoryWasteStat(category: 'Fruits', savedCount: 10, wastedCount: 3),
-      CategoryWasteStat(category: 'Grains & Staples', savedCount: 12, wastedCount: 0),
+    _initCategories();
+  }
+
+  void _initCategories() {
+    _categories = const [
+      _CategoryStat(category: 'Vegetables', savedCount: 14, wastedCount: 2),
+      _CategoryStat(category: 'Dairy', savedCount: 8, wastedCount: 2),
+      _CategoryStat(category: 'Fruits', savedCount: 10, wastedCount: 3),
+      _CategoryStat(category: 'Grains & Staples', savedCount: 12, wastedCount: 0),
     ];
   }
 
@@ -41,96 +69,254 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
     super.dispose();
   }
 
-  void _addOrUpdateRiskScore() {
+  void _addOrUpdateRisk() {
     final name = _ingredientController.text.trim().toLowerCase();
     final score = int.tryParse(_riskController.text.trim());
 
     if (name.isEmpty || score == null || score < 0 || score > 100) {
+      HapticFeedback.vibrate();
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Enter an ingredient name and a risk score from 0 to 100.'),
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          content: const Text('Enter an ingredient name and a risk score (0–100).'),
         ),
       );
       return;
     }
 
+    HapticFeedback.lightImpact();
     setState(() {
-      _currentRiskScores[name] = score;
+      _riskScores[name] = score;
       _ingredientController.clear();
       _riskController.clear();
     });
   }
 
-  WasteAnalyticsSummary _buildCustomSummary() {
-    final expiringSoonCount =
-        _currentRiskScores.values.where((score) => score >= 70).length;
+  void _resetData() {
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _riskScores
+        ..clear()
+        ..addAll({
+          'spinach': 90,
+          'tomato': 80,
+          'milk': 60,
+          'banana': 50,
+        });
+      _initCategories();
+    });
+  }
 
+  MaterialColor _riskColor(int score) {
+    if (score >= 70) return Colors.red;
+    if (score >= 40) return Colors.orange;
+    return Colors.green;
+  }
+
+  String _riskLabel(int score) {
+    if (score >= 70) return 'Urgent';
+    if (score >= 40) return 'Watch';
+    return 'Safe';
+  }
+
+  Color _barColor(double rate) {
+    if (rate >= 80) return Colors.green.shade600;
+    if (rate >= 60) return Colors.amber.shade700;
+    return Colors.redAccent.shade200;
+  }
+
+  String _rankLabel(double saveRate) {
+    if (saveRate >= 85) return 'Eco Champion';
+    if (saveRate >= 70) return 'Zero-Waste Hero';
+    if (saveRate >= 50) return 'Smart Saver';
+    return 'Kitchen Rookie';
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final totalSaved =
         _categories.fold<int>(0, (sum, item) => sum + item.savedCount);
     final totalWasted =
         _categories.fold<int>(0, (sum, item) => sum + item.wastedCount);
     final totalItems = totalSaved + totalWasted;
+    final saveRate = totalItems == 0 ? 0.0 : (totalSaved / totalItems) * 100.0;
+    final estimatedSavings = totalSaved * 45.0;
+    final highRiskCount =
+        _riskScores.values.where((score) => score >= 70).length;
+    final co2SavedKg = totalSaved * 2.5;
+    final mealsRescued = (totalSaved / 3).floor();
+    final rank = _rankLabel(saveRate);
 
-    final reductionPct =
-        totalItems == 0 ? 0.0 : (totalSaved / totalItems) * 100;
-
-    final highestRiskEntries = _currentRiskScores.entries.toList()
+    final sortedRisk = _riskScores.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    final topRiskLabel = highestRiskEntries.isNotEmpty
-        ? '${highestRiskEntries.first.key} (${highestRiskEntries.first.value}%)'
-        : 'none';
+    final topRiskText = sortedRisk.isNotEmpty
+        ? '${sortedRisk.first.key} (${sortedRisk.first.value}%)'
+        : 'none tracked';
 
-    return WasteAnalyticsSummary(
-      itemsSavedThisMonth: totalSaved,
-      itemsExpiringSoon: expiringSoonCount,
-      estimatedMoneySaved: totalSaved * 45.0,
-      wasteReductionPercentage: reductionPct,
-      categoryBreakdown: _categories,
-      insights: [
-        'Highest tracked risk item right now: $topRiskLabel.',
-        'Using the Reverse Meal Planner saved $totalSaved items from expiring this month.',
-        if (expiringSoonCount > 0)
-          '$expiringSoonCount ingredient(s) currently have a risk score of 70% or higher.'
-        else
-          'No critical high-risk items right now—inventory is well balanced.',
-      ],
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final summary = _buildCustomSummary();
-    final baseSummary = _analyticsService.getMonthlySummary(
-      riskScores: _currentRiskScores,
-    );
+    final insights = <String>[
+      'Top spoilage watch right now: $topRiskText.',
+      'You have rescued $totalSaved food items this month (~$mealsRescued meals).',
+      if (highRiskCount > 0)
+        '$highRiskCount ingredient(s) are at 70%+ risk—check the Recipes tab to use them first.'
+      else
+        'All tracked ingredients are currently low-to-moderate risk.',
+    ];
 
     return Scaffold(
+      backgroundColor: const Color(0xFFF3F7F5),
       appBar: AppBar(
-        title: const Text('Waste & Savings Analytics'),
+        title: const Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Analytics',
+              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 21),
+            ),
+            Text(
+              'ShelfLife AI • Waste & Savings',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w400),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Reset demo values',
+            onPressed: _resetData,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+          const SizedBox(width: 4),
+        ],
       ),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 6, 16, 28),
         children: [
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(24),
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color(0xFF0F766E),
+                  Color(0xFF2B9348),
+                ],
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF0F766E).withValues(alpha: 0.24),
+                  blurRadius: 18,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text(
+                      'Impact Summary',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.emoji_events_rounded,
+                            color: Colors.amberAccent,
+                            size: 15,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            rank,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '~${co2SavedKg.toStringAsFixed(1)} kg CO2 prevented • ~$mealsRescued meals rescued',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.95),
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
           Card(
+            elevation: 0,
+            color: Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(22),
+              side: BorderSide(color: Colors.grey.shade200),
+            ),
             child: Padding(
-              padding: const EdgeInsets.all(14),
+              padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Insert Custom Ingredient Risk',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Ingredient Risk Tracker',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        'Tap × to remove',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey.shade600,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 12),
                   Row(
                     children: [
                       Expanded(
                         flex: 2,
                         child: TextField(
                           controller: _ingredientController,
-                          decoration: const InputDecoration(
+                          onSubmitted: (_) => _addOrUpdateRisk(),
+                          decoration: InputDecoration(
                             labelText: 'Ingredient (e.g. potato)',
-                            border: OutlineInputBorder(),
+                            filled: true,
+                            fillColor: const Color(0xFFF8FAF9),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
                           ),
                         ),
                       ),
@@ -139,34 +325,57 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                         child: TextField(
                           controller: _riskController,
                           keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: 'Risk (0-100)',
-                            border: OutlineInputBorder(),
+                          onSubmitted: (_) => _addOrUpdateRisk(),
+                          decoration: InputDecoration(
+                            labelText: 'Risk (0–100)',
+                            filled: true,
+                            fillColor: const Color(0xFFF8FAF9),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
                           ),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 12),
                   SizedBox(
                     width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: _addOrUpdateRiskScore,
-                      icon: const Icon(Icons.add),
-                      label: const Text('Update Risk Score'),
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      onPressed: _addOrUpdateRisk,
+                      icon: const Icon(Icons.add_rounded),
+                      label: const Text('Add / Update Risk Score'),
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 12),
                   Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: _currentRiskScores.entries
-                        .map(
-                          (entry) => Chip(
-                            label: Text('${entry.key}: ${entry.value}%'),
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _riskScores.entries.map((entry) {
+                      final color = _riskColor(entry.value);
+                      return Chip(
+                        backgroundColor: color.withValues(alpha: 0.1),
+                        side: BorderSide(color: color.withValues(alpha: 0.35)),
+                        label: Text(
+                          '${entry.key} • ${entry.value}% (${_riskLabel(entry.value)})',
+                          style: TextStyle(
+                            color: color.shade800,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 12.5,
                           ),
-                        )
-                        .toList(),
+                        ),
+                        onDeleted: () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _riskScores.remove(entry.key));
+                        },
+                      );
+                    }).toList(),
                   ),
                 ],
               ),
@@ -176,19 +385,19 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           Row(
             children: [
               Expanded(
-                child: _MetricCard(
+                child: _MetricTile(
                   title: 'Items Saved',
-                  value: '${summary.itemsSavedThisMonth}',
-                  icon: Icons.eco,
+                  value: '$totalSaved',
+                  icon: Icons.eco_rounded,
                   color: Colors.green,
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: _MetricCard(
+                child: _MetricTile(
                   title: 'Est. Savings',
-                  value: '₹${summary.estimatedMoneySaved.toStringAsFixed(0)}',
-                  icon: Icons.currency_rupee,
+                  value: '₹${estimatedSavings.toStringAsFixed(0)}',
+                  icon: Icons.currency_rupee_rounded,
                   color: Colors.teal,
                 ),
               ),
@@ -198,115 +407,168 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           Row(
             children: [
               Expanded(
-                child: _MetricCard(
+                child: _MetricTile(
                   title: 'Save Rate',
-                  value: '${summary.wasteReductionPercentage.toStringAsFixed(0)}%',
-                  icon: Icons.trending_up,
+                  value: '${saveRate.toStringAsFixed(0)}%',
+                  icon: Icons.trending_up_rounded,
                   color: Colors.blue,
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: _MetricCard(
-                  title: 'High Risk Now',
-                  value: '${summary.itemsExpiringSoon}',
+                child: _MetricTile(
+                  title: 'High Risk (70%+)',
+                  value: '$highRiskCount',
                   icon: Icons.warning_amber_rounded,
                   color: Colors.orange,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 22),
           const Text(
-            'Category Performance (Tap + to log saved item)',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            'Category Performance',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Tap - or + to adjust saved counts',
+            style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),
           ),
           const SizedBox(height: 12),
           ...List.generate(_categories.length, (index) {
             final cat = _categories[index];
-            return Card(
+            final color = _barColor(cat.saveRate);
+            return Container(
               margin: const EdgeInsets.only(bottom: 10),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          cat.category,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        Row(
-                          children: [
-                            Text(
-                              '${cat.savedCount} saved • ${cat.wastedCount} wasted',
-                              style: const TextStyle(fontSize: 12),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: Colors.grey.shade200),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            cat.category,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 14.5,
                             ),
-                            const SizedBox(width: 8),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              tooltip: 'Increment saved count',
-                              icon: const Icon(Icons.add_circle_outline),
-                              onPressed: () {
-                                setState(() {
-                                  _categories[index] = CategoryWasteStat(
-                                    category: cat.category,
-                                    savedCount: cat.savedCount + 1,
-                                    wastedCount: cat.wastedCount,
-                                  );
-                                });
-                              },
+                          ),
+                          Text(
+                            '${cat.saveRate.toStringAsFixed(0)}% saved',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: color,
+                              fontWeight: FontWeight.w600,
                             ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: cat.saveRate / 100,
-                      minHeight: 8,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ],
-                ),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${cat.savedCount} saved • ${cat.wastedCount} wasted',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.remove_circle_outline),
+                            onPressed: cat.savedCount > 0
+                                ? () {
+                                    HapticFeedback.lightImpact();
+                                    setState(() {
+                                      _categories[index] = cat.copyWith(
+                                        savedCount: cat.savedCount - 1,
+                                      );
+                                    });
+                                  }
+                                : null,
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.add_circle_outline),
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              setState(() {
+                                _categories[index] = cat.copyWith(
+                                  savedCount: cat.savedCount + 1,
+                                );
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(
+                    value: (cat.saveRate / 100.0).clamp(0.0, 1.0),
+                    minHeight: 8,
+                    color: color,
+                    backgroundColor: color.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(99),
+                  ),
+                ],
               ),
             );
           }),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
           const Text(
             'Smart Insights',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 10),
-          ...summary.insights.map(
-            (tip) => Card(
+          ...insights.map(
+            (tip) => Container(
               margin: const EdgeInsets.only(bottom: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.grey.shade200),
+              ),
               child: ListTile(
-                leading: const Icon(Icons.lightbulb_outline, color: Colors.amber),
-                title: Text(tip),
+                leading: Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Icon(
+                    Icons.lightbulb_outline_rounded,
+                    color: Colors.amber,
+                    size: 20,
+                  ),
+                ),
+                title: Text(
+                  tip,
+                  style: const TextStyle(fontSize: 13.5),
+                ),
               ),
             ),
           ),
-          if (baseSummary.itemsSavedThisMonth != summary.itemsSavedThisMonth)
-            Text(
-              'Baseline service reference: ${baseSummary.itemsSavedThisMonth} items',
-              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-            ),
         ],
       ),
     );
   }
 }
 
-class _MetricCard extends StatelessWidget {
+class _MetricTile extends StatelessWidget {
   final String title;
   final String value;
   final IconData icon;
   final Color color;
 
-  const _MetricCard({
+  const _MetricTile({
     required this.title,
     required this.value,
     required this.icon,
@@ -315,25 +577,45 @@ class _MetricCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: color, size: 28),
-            const SizedBox(height: 10),
-            Text(
-              value,
-              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+        boxShadow: [
+          BoxShadow(
+            color: color.withValues(alpha: 0.06),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
             ),
-            const SizedBox(height: 4),
-            Text(
-              title,
-              style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+            child: Icon(icon, color: color, size: 22),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            value,
+            style: const TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
             ),
-          ],
-        ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            title,
+            style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+          ),
+        ],
       ),
     );
   }
