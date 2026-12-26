@@ -1,6 +1,9 @@
 import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shelflife_meal_planner_dev/services/gemini_recipe_service.dart';
 
 class _RecipeCardData {
   final String id;
@@ -16,6 +19,8 @@ class _RecipeCardData {
   final Color accent;
   final IconData icon;
   final bool isAiGenerated;
+  final bool isDynamicFallback;
+  final String? matchedFromTitle;
 
   const _RecipeCardData({
     required this.id,
@@ -31,7 +36,89 @@ class _RecipeCardData {
     required this.accent,
     required this.icon,
     this.isAiGenerated = false,
+    this.isDynamicFallback = false,
+    this.matchedFromTitle,
   });
+}
+
+class _RecipeGuardrail {
+  static const Map<String, List<String>> _aliases = {
+    'moong dal': [
+      'moong dal',
+      'moong daal',
+      'mung dal',
+      'mung daal',
+      'yellow moong',
+      'split moong',
+      'pesarattu',
+      'cheela',
+    ],
+    'bhindi': ['bhindi', 'okra', 'ladies finger', 'ladyfinger'],
+    'palak': ['palak', 'spinach', 'saag'],
+    'paneer': ['paneer', 'cottage cheese'],
+    'toor dal': ['toor dal', 'arhar dal', 'pigeon pea'],
+    'eggs': ['egg', 'eggs', 'anda', 'omelette', 'frittata'],
+  };
+
+  static List<String> aliasesFor(String normalizedKey) =>
+      _aliases[normalizedKey] ?? const [];
+
+  static String normalize(String input) {
+    final cleaned = input
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+
+    for (final entry in _aliases.entries) {
+      if (entry.value
+          .any((alias) => cleaned == alias || cleaned.contains(alias))) {
+        return entry.key;
+      }
+    }
+    if (cleaned.endsWith('es') && cleaned.length > 4) {
+      return cleaned.substring(0, cleaned.length - 2);
+    }
+    if (cleaned.endsWith('s') && cleaned.length > 3) {
+      return cleaned.substring(0, cleaned.length - 1);
+    }
+    return cleaned;
+  }
+
+  static List<String> validate({
+    required _RecipeCardData recipe,
+    required List<String> requiredIngredients,
+    bool blockGenericSkillet = true,
+  }) {
+    final violations = <String>[];
+    final titleLower = recipe.title.toLowerCase();
+    final corpus = [
+      recipe.title,
+      ...recipe.ingredients,
+      ...recipe.steps,
+    ].join(' ').toLowerCase();
+
+    final requiredKeys =
+        requiredIngredients.map(normalize).where((e) => e.isNotEmpty).toSet();
+
+    if (blockGenericSkillet &&
+        titleLower.contains('skillet') &&
+        !requiredKeys.any((k) => k.contains('skillet'))) {
+      violations.add('Rejected generic skillet template');
+    }
+
+    for (final raw in requiredIngredients) {
+      final key = normalize(raw);
+      if (key.isEmpty) continue;
+      final terms = <String>{key, ...aliasesFor(key)};
+      final matched = terms.any((t) => corpus.contains(t));
+      if (!matched) {
+        violations.add('Missing required ingredient: $raw');
+      }
+    }
+
+    return violations;
+  }
 }
 
 class RecipeSuggestionScreen extends StatefulWidget {
@@ -47,14 +134,24 @@ class RecipeSuggestionScreen extends StatefulWidget {
 }
 
 class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
+  static const String _prefsPlannedKey = 'shelflife_planned_recipe_ids';
+  static const String _prefsCookedKey = 'shelflife_cooked_recipe_ids';
+  static const String _prefsRemovedKey = 'shelflife_removed_recipe_ids';
+
+  final GeminiRecipeService _geminiService = GeminiRecipeService();
+
   String _selectedFilter = 'All';
   String _searchQuery = '';
+  bool _isGeneratingAi = false;
   final Set<String> _cookedIds = {};
+  final Set<String> _loggedCookedIds = {};
   final Set<String> _removedIds = {};
   final List<_RecipeCardData> _aiRecipes = [];
+  final Map<String, Set<int>> _checkedStepsByRecipe = {};
 
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _aiIngredientsController = TextEditingController();
+  final FocusNode _aiInputFocusNode = FocusNode();
 
   static const List<_RecipeCardData> _builtInRecipes = [
     _RecipeCardData(
@@ -281,10 +378,49 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _loadSavedState();
+  }
+
+  @override
   void dispose() {
     _searchController.dispose();
     _aiIngredientsController.dispose();
+    _aiInputFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadSavedState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final planned = prefs.getStringList(_prefsPlannedKey) ?? const [];
+      final cooked = prefs.getStringList(_prefsCookedKey) ?? const [];
+      final removed = prefs.getStringList(_prefsRemovedKey) ?? const [];
+      if (!mounted) return;
+      setState(() {
+        _cookedIds
+          ..clear()
+          ..addAll(planned);
+        _loggedCookedIds
+          ..clear()
+          ..addAll(cooked);
+        _removedIds
+          ..clear()
+          ..addAll(removed);
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await Future.wait([
+        prefs.setStringList(_prefsPlannedKey, _cookedIds.toList()),
+        prefs.setStringList(_prefsCookedKey, _loggedCookedIds.toList()),
+        prefs.setStringList(_prefsRemovedKey, _removedIds.toList()),
+      ]);
+    } catch (_) {}
   }
 
   List<_RecipeCardData> get _allRecipes => [
@@ -324,149 +460,377 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
     return clean[0].toUpperCase() + clean.substring(1).toLowerCase();
   }
 
-  _RecipeCardData _synthesizeAiRecipe(String rawInput) {
+  bool _looksSweet(List<String> items) {
+    const sweetWords = [
+      'sugar',
+      'brown sugar',
+      'jaggery',
+      'vanilla',
+      'chocolate',
+      'cocoa',
+      'honey',
+      'maple',
+      'flour',
+      'maida',
+      'cake',
+      'cookie',
+      'cream',
+      'condensed milk',
+      'banana',
+      'mango',
+      'berry',
+      'berries',
+      'cinnamon',
+    ];
+    final joined = items.join(' ').toLowerCase();
+    return sweetWords.any((w) => joined.contains(w));
+  }
+
+  bool _containsEggOrMeat(String text) {
+    final t = text.toLowerCase();
+    return RegExp(
+      r'\b(egg|eggs|anda|omelette|bhurji|chicken|mutton|lamb|beef|pork|fish|shrimp|prawn|meat)\b',
+    ).hasMatch(t);
+  }
+
+  bool _hasIngredient(String corpus, String raw) {
+    final lower = raw.trim().toLowerCase();
+    if (lower.isEmpty) return true;
+    final c = corpus.toLowerCase();
+    if (c.contains(lower)) return true;
+
+    final norm = _RecipeGuardrail.normalize(lower);
+    final aliases = _RecipeGuardrail.aliasesFor(norm);
+    final variants = <String>{
+      lower,
+      norm,
+      ...aliases,
+      lower.replaceAll('daal', 'dal'),
+      lower.replaceAll('dal', 'daal'),
+      lower.replaceAll('chilli', 'chili'),
+      lower.replaceAll('chili', 'chilli'),
+    };
+    return variants.any((v) => v.isNotEmpty && c.contains(v));
+  }
+
+  _RecipeCardData? _findBestMatchFromAll(
+    List<String> items, {
+    Set<String> excludeIds = const {},
+  }) {
+    final candidates =
+        _allRecipes.where((r) => !excludeIds.contains(r.id)).toList();
+    if (candidates.isEmpty) return null;
+
+    final lowerItems = items.map((e) => e.toLowerCase()).toList();
+    final wantSweet = _looksSweet(lowerItems);
+    final userAskedNonVeg = _containsEggOrMeat(lowerItems.join(' '));
+
+    _RecipeCardData? best;
+    var bestScore = 0;
+
+    for (final recipe in candidates) {
+      final corpus = [
+        recipe.title,
+        recipe.subtitle,
+        ...recipe.ingredients,
+        ...recipe.steps,
+        ...recipe.expiringIngredients,
+      ].join(' ').toLowerCase();
+
+      if (!userAskedNonVeg &&
+          _containsEggOrMeat([recipe.title, ...recipe.ingredients].join(' '))) {
+        continue;
+      }
+
+      final missingRequired =
+          lowerItems.any((item) => !_hasIngredient(corpus, item));
+      if (missingRequired) {
+        continue;
+      }
+
+      var score = 0;
+      for (final item in lowerItems) {
+        if (_hasIngredient(corpus, item)) score += 3;
+        if (recipe.expiringIngredients
+            .any((e) => e.toLowerCase().contains(item))) {
+          score += 2;
+        }
+      }
+      if (_looksSweet([recipe.title, ...recipe.ingredients]) == wantSweet) {
+        score += 1;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = recipe;
+      }
+    }
+
+    return bestScore >= 2 ? best : null;
+  }
+
+  _RecipeCardData _buildFromPayload(
+    dynamic payload, {
+    required List<String> items,
+    required bool isSweet,
+    String? matchedFromTitle,
+  }) {
+    return _RecipeCardData(
+      id: matchedFromTitle != null
+          ? 'match_${DateTime.now().microsecondsSinceEpoch}'
+          : 'ai_${DateTime.now().microsecondsSinceEpoch}',
+      title: payload.title,
+      subtitle: payload.subtitle,
+      tag: isSweet ? 'Quick (< 20m)' : 'Expiring Soon',
+      prepMinutes: payload.prepMinutes,
+      calories: payload.calories,
+      ingredients: List<String>.from(payload.ingredients),
+      expiringIngredients: items.map((e) => e.toLowerCase()).toList(),
+      appliances: List<String>.from(payload.appliances),
+      steps: List<String>.from(payload.steps),
+      accent: isSweet ? const Color(0xFF9A3412) : const Color(0xFF0D9488),
+      icon: isSweet ? Icons.cake_rounded : Icons.auto_awesome_rounded,
+      isAiGenerated: true,
+      isDynamicFallback: false,
+      matchedFromTitle: matchedFromTitle,
+    );
+  }
+
+  Future<void> _generateAiRecipe({
+    List<String>? overrideItems,
+    Set<String> excludeIds = const {},
+  }) async {
+    if (_isGeneratingAi) return;
+
+    final rawInput = overrideItems != null
+        ? overrideItems.join(', ')
+        : _aiIngredientsController.text.trim();
     final parts = rawInput
         .split(RegExp(r'[,;\n]+'))
         .map(_formatIngredient)
         .where((s) => s.isNotEmpty)
         .toList();
-
     final items = parts.isNotEmpty
         ? parts
         : widget.priorityIngredients.map(_formatIngredient).toList();
 
+    final isSweet = _looksSweet(items);
+    final userAskedNonVeg = _containsEggOrMeat(items.join(' '));
+
+    setState(() => _isGeneratingAi = true);
+    HapticFeedback.mediumImpact();
+
+    final existingMatch = _findBestMatchFromAll(items, excludeIds: excludeIds);
+    _RecipeCardData generated;
+    String? noticeMessage;
+
+    if (existingMatch != null) {
+      generated = _RecipeCardData(
+        id: existingMatch.id,
+        title: existingMatch.title,
+        subtitle: existingMatch.subtitle,
+        tag: existingMatch.tag,
+        prepMinutes: existingMatch.prepMinutes,
+        calories: existingMatch.calories,
+        ingredients: existingMatch.ingredients,
+        expiringIngredients: existingMatch.expiringIngredients,
+        appliances: existingMatch.appliances,
+        steps: existingMatch.steps,
+        accent: existingMatch.accent,
+        icon: existingMatch.icon,
+        isAiGenerated: true,
+        matchedFromTitle: existingMatch.title,
+      );
+      noticeMessage =
+          'AI matched an existing recipe from All: ${existingMatch.title}';
+    } else if (_geminiService.hasApiKey) {
+      try {
+        final payload = await _geminiService.generateRecipe(
+          items: items,
+          isSweet: isSweet,
+        );
+        var candidate =
+            _buildFromPayload(payload, items: items, isSweet: isSweet);
+        var violations = _RecipeGuardrail.validate(
+          recipe: candidate,
+          requiredIngredients: items,
+        );
+        final hasNonVeg = !userAskedNonVeg &&
+            _containsEggOrMeat(
+                [candidate.title, ...candidate.ingredients].join(' '));
+
+        if (violations.isNotEmpty || hasNonVeg) {
+          final retryPayload = await _geminiService.generateRecipe(
+            items: [
+              ...items,
+              'STRICT RULE: Must use ${items.join(", ")} in title, ingredients, and steps. Do NOT use eggs or skillet.',
+            ],
+            isSweet: isSweet,
+          );
+          candidate =
+              _buildFromPayload(retryPayload, items: items, isSweet: isSweet);
+          violations = _RecipeGuardrail.validate(
+            recipe: candidate,
+            requiredIngredients: items,
+          );
+        }
+
+        final retryHasNonVeg = !userAskedNonVeg &&
+            _containsEggOrMeat(
+                [candidate.title, ...candidate.ingredients].join(' '));
+
+        if (violations.isEmpty && !retryHasNonVeg) {
+          generated = candidate;
+        } else {
+          generated = _smartFallbackRecipe(items);
+          noticeMessage =
+              'Guardrail blocked ungrounded AI output; used ingredient fallback.';
+        }
+      } catch (_) {
+        generated = _smartFallbackRecipe(items);
+        noticeMessage =
+            'Offline mode: Gemini request failed, used ingredient fallback.';
+      }
+    } else {
+      generated = _smartFallbackRecipe(items);
+      noticeMessage = 'Offline mode: no API key set, used ingredient fallback.';
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isGeneratingAi = false;
+      _aiRecipes.removeWhere((r) => r.id == generated.id);
+      _aiRecipes.insert(0, generated);
+      _selectedFilter = 'All';
+      if (overrideItems == null) {
+        _aiIngredientsController.clear();
+      }
+    });
+
+    if (noticeMessage != null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+              behavior: SnackBarBehavior.floating, content: Text(noticeMessage)),
+        );
+    }
+
+    _openRecipeSheet(generated, sourceItems: items);
+  }
+
+  _RecipeCardData _smartFallbackRecipe(List<String> items) {
     final primary = items.first;
-    final secondary = items.length > 1 ? items[1] : 'Ginger-Garlic & Herbs';
-    final comboLabel = items.length > 1 ? '$primary & $secondary' : primary;
+    final combo = items.length > 1 ? '$primary & ${items[1]}' : primary;
+    final primaryNorm = _RecipeGuardrail.normalize(primary);
+    final isDal = primaryNorm.contains('dal') || primaryNorm.contains('lentil');
+    final isGrain = primaryNorm.contains('rice') ||
+        primaryNorm.contains('oats') ||
+        primaryNorm.contains('atta');
 
-    final styles = [
-      (
-        suffix: 'Tadka Skillet Toss',
-        subtitle:
-            'AI-crafted recipe with jeera-spice tempering built around $comboLabel',
+    if (_looksSweet(items)) {
+      return _RecipeCardData(
+        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+        title: '$combo Warm Dessert Bowl',
+        subtitle: 'Sweet baking/dessert idea (no savory tadka spices)',
         tag: 'Quick (< 20m)',
-        mins: 15,
-        kcal: 310,
-        accent: const Color(0xFF0D9488),
-        icon: Icons.auto_awesome_rounded,
-        appliances: const ['Gas Stove / Induction', 'Kadai / Skillet'],
-        steps: [
-          'Wash and prep ${items.take(3).join(", ")}, and set out your spices and salt before heating the pan.',
-          'Warm 1 tbsp oil or ghee in a kadai or skillet over medium heat; add 1/2 tsp jeera (cumin) and let it splutter for 20 seconds.',
-          'Add minced garlic or ginger along with 1/4 tsp haldi and a pinch of chili powder; stir for 15 seconds so the seasoning blooms.',
-          'Add $primary first and cook for 3–4 minutes, then fold in $secondary and season with salt to taste.',
-          'Toss for 2–3 minutes until evenly coated and hot, finish with fresh herbs or a squeeze of lemon, taste, and serve.',
+        prepMinutes: 20,
+        calories: 380,
+        ingredients: [
+          ...items,
+          if (!items.any((e) => e.toLowerCase().contains('butter'))) 'Butter',
+          if (!items.any((e) => e.toLowerCase().contains('milk'))) 'Milk',
         ],
-      ),
-      (
-        suffix: 'Spiced Protein Bowl',
-        subtitle: 'AI balanced bowl combining $comboLabel with warm spices',
-        tag: 'High Protein',
-        mins: 18,
-        kcal: 390,
-        accent: const Color(0xFF2563EB),
-        icon: Icons.bolt_rounded,
-        appliances: const ['Gas Stove / Induction', 'Saucepan / Skillet'],
+        expiringIngredients: items.map((e) => e.toLowerCase()).toList(),
+        appliances: const ['Mixing Bowl', 'Saucepan / Oven'],
         steps: [
-          'Prep ${items.take(3).join(", ")} into uniform pieces so they cook at an even pace.',
-          'Heat 1 tsp oil or ghee in a saucepan or skillet on medium heat and toast cumin or coriander powder for 20 seconds.',
-          'Add $primary and cook until tender, then stir in $secondary and a splash of water; simmer gently for 3–5 minutes.',
-          'Season with salt, black pepper, and a pinch of garam masala, transfer to a bowl, and garnish with herbs.',
+          'Prep ${items.join(', ')} and measure dry vs. wet ingredients separately.',
+          'Cream softened butter with sugar/brown sugar until smooth, then fold in flavorings.',
+          'Combine with remaining ingredients gently, then bake or warm until set.',
         ],
-      ),
-      (
-        suffix: 'Zero-Waste Masala Medley',
-        subtitle:
-            'AI rescue recipe with full seasoning to put $comboLabel to work now',
-        tag: 'Expiring Soon',
-        mins: 14,
-        kcal: 285,
-        accent: const Color(0xFFEA580C),
-        icon: Icons.recycling_rounded,
-        appliances: const ['Gas Stove / Induction', 'Kadai / Pan'],
-        steps: [
-          'Sort and prep $primary and $secondary first so high-priority ingredients are used right away.',
-          'Heat oil or ghee in a kadai over medium heat; add mustard/cumin seeds and curry leaves or herbs until fragrant.',
-          'Add $primary and $secondary with salt, haldi, and mild chili; cook for 4–6 minutes, stirring occasionally, until tender.',
-          'Finish off heat with lemon juice or fresh coriander, check seasoning, and serve warm.',
-        ],
-      ),
-    ];
+        accent: const Color(0xFF9A3412),
+        icon: Icons.cake_rounded,
+        isAiGenerated: true,
+        isDynamicFallback: true,
+      );
+    }
 
-    final chosen = styles[Random().nextInt(styles.length)];
-    final allIngredients = [
-      ...items,
-      'Oil / Ghee',
-      'Jeera, Haldi & Garam Masala',
-      'Salt, Pepper & Fresh Herbs',
-    ];
+    final title = isDal
+        ? '$primary Tadka & Khichdi Bowl'
+        : isGrain
+            ? 'Homestyle $primary Masala Bowl'
+            : 'Homestyle $combo Sabzi';
 
     return _RecipeCardData(
       id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-      title: 'AI $comboLabel ${chosen.suffix}',
-      subtitle: chosen.subtitle,
-      tag: chosen.tag,
-      prepMinutes: chosen.mins,
-      calories: chosen.kcal,
-      ingredients: allIngredients,
+      title: title,
+      subtitle: 'Eggless homestyle recipe built directly from ${items.join(', ')}',
+      tag: 'Expiring Soon',
+      prepMinutes: 16,
+      calories: 310,
+      ingredients: [
+        ...items,
+        'Ghee / Oil',
+        'Haldi & Jeera',
+        'Salt & Coriander',
+      ],
       expiringIngredients: items.map((e) => e.toLowerCase()).toList(),
-      appliances: chosen.appliances,
-      steps: chosen.steps,
-      accent: chosen.accent,
-      icon: chosen.icon,
+      appliances: isDal
+          ? const ['Pressure Cooker / Pot', 'Tadka Pan']
+          : const ['Gas Stove / Induction', 'Kadai / Pan'],
+      steps: [
+        'Wash, chop, and measure ${items.join(', ')} before turning on the heat.',
+        'Heat ghee or oil, splutter jeera and a pinch of hing, then add haldi so the tadka blooms.',
+        if (isDal)
+          'Add $primary with water and salt, pressure-cook or simmer until soft, then pour the tadka over and garnish.'
+        else
+          'Add $primary and cook until tender, adjusting salt and spices before garnishing with fresh coriander.',
+      ],
+      accent: const Color(0xFF0D9488),
+      icon: Icons.auto_awesome_rounded,
       isAiGenerated: true,
+      isDynamicFallback: true,
     );
-  }
-
-  void _generateAiRecipe() {
-    final generated = _synthesizeAiRecipe(_aiIngredientsController.text);
-    HapticFeedback.mediumImpact();
-    setState(() {
-      _aiRecipes.insert(0, generated);
-      _selectedFilter = 'All';
-      _aiIngredientsController.clear();
-    });
-    _openRecipeSheet(generated);
   }
 
   void _removeRecipe(_RecipeCardData recipe, {bool closeSheet = false}) {
     final aiIndex = _aiRecipes.indexWhere((item) => item.id == recipe.id);
     final removedAiItem = aiIndex != -1 ? _aiRecipes[aiIndex] : null;
+    final wasPlanned = _cookedIds.remove(recipe.id);
+    final wasLogged = _loggedCookedIds.remove(recipe.id);
 
     HapticFeedback.mediumImpact();
-    if (closeSheet) {
-      Navigator.of(context).pop();
-    }
+    if (closeSheet) Navigator.of(context).pop();
 
     setState(() {
-      _cookedIds.remove(recipe.id);
       if (removedAiItem != null) {
         _aiRecipes.removeAt(aiIndex);
       } else {
         _removedIds.add(recipe.id);
       }
     });
+    _saveState();
 
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
           content: Text('Removed "${recipe.title}".'),
           action: SnackBarAction(
             label: 'Undo',
             onPressed: () {
               setState(() {
                 if (removedAiItem != null) {
-                  final restoreAt = aiIndex.clamp(0, _aiRecipes.length);
-                  _aiRecipes.insert(restoreAt, removedAiItem);
+                  _aiRecipes.insert(
+                      aiIndex.clamp(0, _aiRecipes.length), removedAiItem);
                 } else {
                   _removedIds.remove(recipe.id);
                 }
+                if (wasPlanned) _cookedIds.add(recipe.id);
+                if (wasLogged) _loggedCookedIds.add(recipe.id);
               });
+              _saveState();
             },
           ),
         ),
@@ -475,33 +839,82 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
 
   void _restoreAllRecipes() {
     HapticFeedback.lightImpact();
-    setState(() {
-      _removedIds.clear();
-    });
+    setState(() => _removedIds.clear());
+    _saveState();
   }
 
   void _surpriseMe() {
     final pool = _visibleRecipes.isNotEmpty ? _visibleRecipes : _allRecipes;
-    if (pool.isEmpty) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-            content: const Text('No recipes available right now.'),
-          ),
-        );
-      return;
-    }
-    final pick = pool[Random().nextInt(pool.length)];
+    if (pool.isEmpty) return;
     HapticFeedback.lightImpact();
-    _openRecipeSheet(pick);
+    _openRecipeSheet(pool[Random().nextInt(pool.length)]);
   }
 
-  void _openRecipeSheet(_RecipeCardData recipe) {
+  Widget _buildIngredientProofBanner(
+    _RecipeCardData recipe,
+    List<String> requiredIngredients,
+  ) {
+    final corpus = [
+      recipe.title,
+      ...recipe.ingredients,
+      ...recipe.steps,
+    ].join(' ').toLowerCase();
+
+    final results = requiredIngredients
+        .map((item) => (item: item, ok: _hasIngredient(corpus, item)))
+        .toList();
+    final hasNonVegConflict =
+        !_containsEggOrMeat(requiredIngredients.join(' ')) &&
+            _containsEggOrMeat([recipe.title, ...recipe.ingredients].join(' '));
+    final allOk = results.every((r) => r.ok) && !hasNonVegConflict;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: allOk ? Colors.green.shade50 : Colors.amber.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: allOk ? Colors.green.shade400 : Colors.amber.shade400,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            allOk
+                ? 'Verified Main Ingredients Included'
+                : hasNonVegConflict
+                    ? 'Blocked Non-Veg / Egg Mismatch'
+                    : 'Missing Required Ingredients',
+            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: results
+                .map(
+                  (r) => Chip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text('${r.ok ? "✓" : "!"} ${r.item}'),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openRecipeSheet(
+    _RecipeCardData recipe, {
+    List<String>? sourceItems,
+  }) {
+    final itemsForRetry = sourceItems ??
+        (recipe.expiringIngredients.isNotEmpty
+            ? recipe.expiringIngredients
+            : widget.priorityIngredients);
+
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -512,10 +925,14 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
       builder: (context) {
         return StatefulBuilder(
           builder: (context, setModalState) {
-            final isCooked = _cookedIds.contains(recipe.id);
+            final isPlanned = _cookedIds.contains(recipe.id);
+            final isLogged = _loggedCookedIds.contains(recipe.id);
+            final checkedSteps =
+                _checkedStepsByRecipe.putIfAbsent(recipe.id, () => <int>{});
+
             return DraggableScrollableSheet(
               expand: false,
-              initialChildSize: 0.8,
+              initialChildSize: 0.82,
               minChildSize: 0.45,
               maxChildSize: 0.92,
               builder: (context, scrollController) {
@@ -534,6 +951,10 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                       ),
                     ),
                     const SizedBox(height: 16),
+                    if (recipe.isAiGenerated) ...[
+                      _buildIngredientProofBanner(recipe, itemsForRetry),
+                      const SizedBox(height: 12),
+                    ],
                     Row(
                       children: [
                         Container(
@@ -557,7 +978,11 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                                 Padding(
                                   padding: const EdgeInsets.only(bottom: 4),
                                   child: Text(
-                                    'AI GENERATED',
+                                    recipe.matchedFromTitle != null
+                                        ? 'AI MATCHED FROM ALL'
+                                        : recipe.isDynamicFallback
+                                            ? 'VERIFIED FALLBACK'
+                                            : 'AI GENERATED',
                                     style: TextStyle(
                                       fontSize: 10.5,
                                       fontWeight: FontWeight.w800,
@@ -575,7 +1000,7 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${recipe.prepMinutes} mins • ${recipe.calories} kcal',
+                                '${recipe.prepMinutes} mins • ${recipe.calories} kcal • ${checkedSteps.length}/${recipe.steps.length} steps done',
                                 style: TextStyle(
                                   fontSize: 13,
                                   color: Colors.grey.shade600,
@@ -595,6 +1020,39 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                         ),
                       ],
                     ),
+                    if (recipe.isAiGenerated) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                _generateAiRecipe(
+                                  overrideItems: itemsForRetry,
+                                  excludeIds: {recipe.id},
+                                );
+                              },
+                              icon: const Icon(Icons.refresh_rounded, size: 18),
+                              label: const Text('Regenerate'),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                _aiIngredientsController.text =
+                                    itemsForRetry.join(', ');
+                                _aiInputFocusNode.requestFocus();
+                              },
+                              icon: const Icon(Icons.edit_rounded, size: 18),
+                              label: const Text('Adjust Items'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 18),
                     const Text(
                       'Appliances Used',
@@ -677,83 +1135,137 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                     ),
                     const SizedBox(height: 16),
                     const Text(
-                      'Full Cooking & Seasoning Instructions',
+                      'Interactive Cooking Checklist',
                       style:
                           TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 8),
-                    ...List.generate(
-                      recipe.steps.length,
-                      (index) => Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Container(
-                              width: 24,
-                              height: 24,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: recipe.accent.withValues(alpha: 0.14),
-                                shape: BoxShape.circle,
-                              ),
-                              child: Text(
-                                '${index + 1}',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: recipe.accent,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                recipe.steps[index],
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  height: 1.45,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          backgroundColor:
-                              isCooked ? Colors.green.shade700 : recipe.accent,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(15),
-                          ),
-                        ),
-                        onPressed: () {
-                          HapticFeedback.mediumImpact();
+                    ...List.generate(recipe.steps.length, (index) {
+                      final done = checkedSteps.contains(index);
+                      return InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
                           setState(() {
-                            if (isCooked) {
-                              _cookedIds.remove(recipe.id);
+                            if (done) {
+                              checkedSteps.remove(index);
                             } else {
-                              _cookedIds.add(recipe.id);
+                              checkedSteps.add(index);
                             }
                           });
                           setModalState(() {});
                         },
-                        icon: Icon(
-                          isCooked
-                              ? Icons.check_circle_rounded
-                              : Icons.restaurant_rounded,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                done
+                                    ? Icons.check_box_rounded
+                                    : Icons.check_box_outline_blank_rounded,
+                                size: 22,
+                                color: done
+                                    ? Colors.green.shade700
+                                    : recipe.accent,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  '${index + 1}. ${recipe.steps[index]}',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    height: 1.45,
+                                    decoration: done
+                                        ? TextDecoration.lineThrough
+                                        : null,
+                                    color: done
+                                        ? Colors.grey.shade500
+                                        : Colors.black87,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        label: Text(
-                          isCooked
-                              ? 'Planned for Today'
-                              : 'Add to Today\'s Meal',
+                      );
+                    }),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              backgroundColor: isPlanned
+                                  ? Colors.green.shade700
+                                  : recipe.accent,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(15),
+                              ),
+                            ),
+                            onPressed: () {
+                              HapticFeedback.mediumImpact();
+                              setState(() {
+                                if (isPlanned) {
+                                  _cookedIds.remove(recipe.id);
+                                } else {
+                                  _cookedIds.add(recipe.id);
+                                }
+                              });
+                              _saveState();
+                              setModalState(() {});
+                            },
+                            icon: Icon(
+                              isPlanned
+                                  ? Icons.check_circle_rounded
+                                  : Icons.restaurant_rounded,
+                            ),
+                            label: Text(
+                              isPlanned ? 'Planned' : 'Add to Meal',
+                            ),
+                          ),
                         ),
-                      ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              foregroundColor: isLogged
+                                  ? Colors.teal.shade800
+                                  : Colors.black87,
+                              side: BorderSide(
+                                color: isLogged
+                                    ? Colors.teal.shade400
+                                    : Colors.grey.shade300,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(15),
+                              ),
+                            ),
+                            onPressed: () {
+                              HapticFeedback.mediumImpact();
+                              setState(() {
+                                if (isLogged) {
+                                  _loggedCookedIds.remove(recipe.id);
+                                } else {
+                                  _loggedCookedIds.add(recipe.id);
+                                }
+                              });
+                              _saveState();
+                              setModalState(() {});
+                            },
+                            icon: Icon(
+                              isLogged
+                                  ? Icons.task_alt_rounded
+                                  : Icons.done_all_rounded,
+                            ),
+                            label: Text(
+                              isLogged ? 'Cooked & Logged' : 'Mark Cooked',
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                     SizedBox(
@@ -800,7 +1312,7 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
               style: TextStyle(fontWeight: FontWeight.w800, fontSize: 21),
             ),
             Text(
-              'ShelfLife AI • Smart Recipes & Pantry Chef',
+              'ShelfLife AI • Smart Recipes & AI Chef',
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.w400),
             ),
           ],
@@ -867,10 +1379,10 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                         borderRadius: BorderRadius.circular(20),
                       ),
                       child: Text(
-                        '${_cookedIds.length} planned',
+                        '${_cookedIds.length} planned • ${_loggedCookedIds.length} cooked',
                         style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 12,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -941,7 +1453,7 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    'Type leftover items (or leave blank to use priority items)',
+                    'Matches recipes in All first (or leave blank to use priority items)',
                     style: TextStyle(
                       fontSize: 12.5,
                       color: Colors.grey.shade600,
@@ -953,9 +1465,10 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                       Expanded(
                         child: TextField(
                           controller: _aiIngredientsController,
+                          focusNode: _aiInputFocusNode,
                           onSubmitted: (_) => _generateAiRecipe(),
                           decoration: InputDecoration(
-                            hintText: 'e.g. potato, curd, peas',
+                            hintText: 'e.g. spinach, tomato, banana',
                             filled: true,
                             fillColor: const Color(0xFFF8FAF9),
                             contentPadding: const EdgeInsets.symmetric(
@@ -984,9 +1497,20 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                             borderRadius: BorderRadius.circular(14),
                           ),
                         ),
-                        onPressed: _generateAiRecipe,
-                        icon: const Icon(Icons.auto_awesome, size: 18),
-                        label: const Text('Generate'),
+                        onPressed: _isGeneratingAi ? null : _generateAiRecipe,
+                        icon: _isGeneratingAi
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.auto_awesome, size: 18),
+                        label: Text(
+                          _isGeneratingAi ? 'Thinking...' : 'Generate',
+                        ),
                       ),
                     ],
                   ),
@@ -1071,7 +1595,8 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
             )
           else
             ...recipes.map((recipe) {
-              final isCooked = _cookedIds.contains(recipe.id);
+              final isPlanned = _cookedIds.contains(recipe.id);
+              final isLogged = _loggedCookedIds.contains(recipe.id);
               final matchedItems = recipe.expiringIngredients
                   .where((item) => prioritySet.contains(item.toLowerCase()))
                   .toList();
@@ -1082,7 +1607,7 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(22),
                   border: Border.all(
-                    color: isCooked
+                    color: isPlanned
                         ? Colors.green.shade300
                         : Colors.grey.shade200,
                   ),
@@ -1147,7 +1672,9 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                                                 BorderRadius.circular(12),
                                           ),
                                           child: Text(
-                                            'AI',
+                                            recipe.matchedFromTitle != null
+                                                ? 'AI Match'
+                                                : 'AI',
                                             style: TextStyle(
                                               fontSize: 11,
                                               fontWeight: FontWeight.w800,
@@ -1155,7 +1682,7 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                                             ),
                                           ),
                                         ),
-                                      if (isCooked)
+                                      if (isPlanned)
                                         Container(
                                           margin: const EdgeInsets.only(left: 6),
                                           padding: const EdgeInsets.symmetric(
@@ -1174,6 +1701,28 @@ class _RecipeSuggestionScreenState extends State<RecipeSuggestionScreen> {
                                               fontSize: 11,
                                               fontWeight: FontWeight.w700,
                                               color: Colors.green.shade800,
+                                            ),
+                                          ),
+                                        ),
+                                      if (isLogged)
+                                        Container(
+                                          margin: const EdgeInsets.only(left: 6),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.teal
+                                                .withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                          ),
+                                          child: Text(
+                                            'Cooked',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                              color: Colors.teal.shade800,
                                             ),
                                           ),
                                         ),
